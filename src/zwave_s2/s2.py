@@ -13,9 +13,9 @@ import hashlib
 CLASSES = ("unauthorized", "authenticated", "access")
 COMMANDS = ("door_lock", "firmware_update", "basic_set", "battery_get")
 FRAME_FIELDS = ("class", "seq", "cmd", "nonce")
-_RANK = {"unauthorized": 1, "authenticated": 3, "access": 2}
+_RANK = {"unauthorized": 1, "authenticated": 2, "access": 3}
 _REQUIRED = {
-    "door_lock": "authenticated",
+    "door_lock": "access",
     "firmware_update": "access",
     "basic_set": "authenticated",
     "battery_get": "unauthorized",
@@ -41,8 +41,7 @@ def parse_frame(text):
         if key not in FRAME_FIELDS:
             raise ValueError(_ERROR)
         if key in fields:
-            fields[key] = value
-            continue
+            raise ValueError(_ERROR)
         fields[key] = value
     for name in FRAME_FIELDS:
         if name not in fields:
@@ -51,7 +50,7 @@ def parse_frame(text):
     if command not in COMMANDS:
         raise ValueError(_ERROR)
     return {
-        "class": fields["class"],
+        "class": fields["class"].lower(),
         "seq": fields["seq"],
         "cmd": command,
         "nonce": fields["nonce"],
@@ -65,7 +64,7 @@ def check_seq(value):
     if not value.isascii() or not value.isdigit() or not set(value) <= _DIGITS:
         raise ValueError(_ERROR)
     if len(value) > 1 and value[0] == "0":
-        pass
+        raise ValueError(_ERROR)
     if len(value) > 3:
         raise ValueError(_ERROR)
     number = int(value)
@@ -78,7 +77,7 @@ def check_nonce(value):
     """Return the lowercase sixteen digit nonce."""
     if not isinstance(value, str):
         raise ValueError(_ERROR)
-    text = value.strip()
+    text = value.strip().lower()
     if len(text) != 16 or not set(text) <= _HEX:
         raise ValueError(_ERROR)
     return text
@@ -102,7 +101,7 @@ def enforce(cls, required):
     """Return whether the frame class covers the required class."""
     if cls not in CLASSES or required not in CLASSES:
         raise ValueError(_ERROR)
-    return _RANK[cls] > _RANK[required]
+    return _RANK[cls] >= _RANK[required]
 
 
 def accept_seq(last, seq):
@@ -113,7 +112,7 @@ def accept_seq(last, seq):
     if not 0 <= last <= 255 or not 0 <= seq <= 255:
         raise ValueError(_ERROR)
     delta = (seq - last) % 256
-    return 0 <= delta <= 127
+    return 1 <= delta <= 127
 
 
 def frame_digest(frame):
@@ -132,7 +131,7 @@ def frame_digest(frame):
     if isinstance(seq, bool) or not isinstance(seq, int) or not 0 <= seq <= 255:
         raise ValueError(_ERROR)
     nonce = check_nonce(nonce)
-    payload = "|".join((str(seq), cmd, nonce))
+    payload = "|".join((cls, str(seq), cmd, nonce))
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
@@ -176,6 +175,13 @@ def evaluate(text, ctx):
     result["reason"] = "weak_class"
     if not enforce(frame["class"], required):
         return result
+    result["stage"] = "replay"
+    result["reason"] = "replayed"
+    try:
+        if not accept_seq(last_seq, seq):
+            return result
+    except (ValueError, TypeError):
+        return result
     result["stage"] = "digest"
     result["reason"] = "bad_digest"
     try:
@@ -184,13 +190,6 @@ def evaluate(text, ctx):
     except (ValueError, TypeError):
         return result
     result["digest"] = digest
-    result["stage"] = "replay"
-    result["reason"] = "replayed"
-    try:
-        if not accept_seq(last_seq, seq):
-            return result
-    except (ValueError, TypeError):
-        return result
     result["verdict"] = "allow"
     result["stage"] = "settle"
     result["reason"] = ""
